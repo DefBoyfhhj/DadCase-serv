@@ -1,0 +1,48 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id              Int      @id @default(autoincrement())
+  telegramId      BigInt   @unique
+  username        String?
+  firstName       String?
+  balance         Int      @default(0)
+  lastFreeCaseAt  DateTime?
+  createdAt       DateTime @default(now())
+  openings        Opening[]
+  payments        Payment[]
+}
+
+model Opening {
+  id         Int      @id @default(autoincrement())
+  userId     Int
+  user       User     @relation(fields: [userId], references: [id])
+  caseId     String
+  prizeName  String
+  prizeValue Int
+  createdAt  DateTime @default(now())
+}
+
+model Payment {
+  id        Int      @id @default(autoincrement())
+  userId    Int
+  user      User     @relation(fields: [userId], references: [id])
+  amount    Int
+  chargeId  String   @unique
+  createdAt DateTime @default(now())
+}
+
+model PromoCode {
+  id        Int       @id @default(autoincrement())
+  code      String    @unique
+  amount    Int
+  usedBy    Int?
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+}
