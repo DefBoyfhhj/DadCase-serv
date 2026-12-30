@@ -1,0 +1,191 @@
+import express from "express";
+import cors from "cors";
+import { PrismaClient } from "@prisma/client";
+import { validateInitData, TelegramUser } from "./auth";
+import { CASES, pickWeighted } from "./cases";
+import { bot } from "./bot";
+
+const prisma = new PrismaClient();
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+const BOT_TOKEN = process.env.BOT_TOKEN!;
+
+declare global {
+  namespace Express {
+    interface Request {
+      tgUser?: TelegramUser;
+    }
+  }
+}
+
+function authMiddleware(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const initData = req.headers["x-telegram-init-data"] as string;
+  if (!initData) return res.status(401).json({ error: "Missing initData" });
+
+  try {
+    req.tgUser = validateInitData(initData, BOT_TOKEN);
+    next();
+  } catch (e: any) {
+    return res.status(401).json({ error: e.message });
+  }
+}
+
+async function getOrCreateUser(tg: TelegramUser) {
+  const telegramId = BigInt(tg.id);
+  let user = await prisma.user.findUnique({ where: { telegramId } });
+  if (!user) {
+    user = await prisma.user.create({
+      data: {
+        telegramId,
+        username: tg.username,
+        firstName: tg.first_name,
+        balance: 0,
+      },
+    });
+  }
+  return user;
+}
+
+app.post("/api/auth", authMiddleware, async (req, res) => {
+  const user = await getOrCreateUser(req.tgUser!);
+  res.json({
+    id: user.id,
+    telegramId: Number(user.telegramId),
+    balance: user.balance,
+    lastFreeCaseAt: user.lastFreeCaseAt,
+  });
+});
+
+app.get("/api/user", authMiddleware, async (req, res) => {
+  const user = await getOrCreateUser(req.tgUser!);
+  const now = Date.now();
+  const cooldownMs = 24 * 60 * 60 * 1000;
+  const lastFree = user.lastFreeCaseAt?.getTime() ?? 0;
+  const freeAvailableAt = lastFree + cooldownMs;
+  const freeReady = now >= freeAvailableAt;
+
+  res.json({
+    balance: user.balance,
+    freeReady,
+    freeAvailableAt: freeReady ? null : freeAvailableAt,
+  });
+});
+
+app.get("/api/cases", (_req, res) => {
+  res.json(CASES.map((c) => ({ id: c.id, title: c.title, price: c.price, cooldownHours: c.cooldownHours })));
+});
+
+app.post("/api/case/open", authMiddleware, async (req, res) => {
+  const { caseId } = req.body;
+  const cfg = CASES.find((c) => c.id === caseId);
+  if (!cfg) return res.status(400).json({ error: "Unknown case" });
+
+  const user = await getOrCreateUser(req.tgUser!);
+  const now = new Date();
+
+  if (cfg.id === "free") {
+    const cooldownMs = (cfg.cooldownHours ?? 24) * 60 * 60 * 1000;
+    if (user.lastFreeCaseAt && now.getTime() - user.lastFreeCaseAt.getTime() < cooldownMs) {
+      return res.status(400).json({ error: "Free case cooldown active" });
+    }
+  }
+
+  if (cfg.price > 0 && user.balance < cfg.price) {
+    return res.status(400).json({ error: "Insufficient balance" });
+  }
+
+  const prize = pickWeighted(cfg.prizes);
+
+  await prisma.$transaction([
+    prisma.user.update({
+      where: { id: user.id },
+      data: {
+        balance: cfg.price > 0 ? { decrement: cfg.price } : undefined,
+        lastFreeCaseAt: cfg.id === "free" ? now : undefined,
+      },
+    }),
+    prisma.opening.create({
+      data: {
+        userId: user.id,
+        caseId: cfg.id,
+        prizeName: prize.name,
+        prizeValue: prize.value,
+      },
+    }),
+  ]);
+
+  await prisma.user.update({
+    where: { id: user.id },
+    data: { balance: { increment: prize.value } },
+  });
+
+  const updated = await prisma.user.findUnique({ where: { id: user.id } });
+
+  res.json({
+    prize: { name: prize.name, value: prize.value },
+    newBalance: updated!.balance,
+  });
+});
+
+app.post("/api/invoice", authMiddleware, async (req, res) => {
+  const { amount } = req.body;
+  const allowed = [50, 100, 250, 500];
+  if (!allowed.includes(amount)) {
+    return res.status(400).json({ error: "Invalid amount" });
+  }
+
+  const user = await getOrCreateUser(req.tgUser!);
+
+  await bot.api.sendInvoice(
+    Number(user.telegramId),
+    `Пополнение DadCase на ${amount} ⭐`,
+    `Пакет ${amount} Stars для открытия кейсов`,
+    `topup_${user.id}_${amount}_${Date.now()}`,
+    "XTR",
+    [{ label: `${amount} Stars`, amount }]
+  );
+
+  res.json({ ok: true });
+});
+
+app.post("/api/promo", authMiddleware, async (req, res) => {
+  const { code } = req.body;
+  if (!code) return res.status(400).json({ error: "Missing code" });
+
+  const user = await getOrCreateUser(req.tgUser!);
+
+  const promo = await prisma.promoCode.findUnique({ where: { code } });
+  if (!promo) return res.status(400).json({ error: "Promo not found" });
+  if (promo.usedBy) return res.status(400).json({ error: "Promo already used" });
+
+  await prisma.$transaction([
+    prisma.promoCode.update({
+      where: { id: promo.id },
+      data: { usedBy: user.id, usedAt: new Date() },
+    }),
+    prisma.user.update({
+      where: { id: user.id },
+      data: { balance: { increment: promo.amount } },
+    }),
+  ]);
+
+  const updated = await prisma.user.findUnique({ where: { id: user.id } });
+  res.json({ ok: true, amount: promo.amount, newBalance: updated!.balance });
+});
+
+app.get("/api/history", authMiddleware, async (req, res) => {
+  const user = await getOrCreateUser(req.tgUser!);
+  const openings = await prisma.opening.findMany({
+    where: { userId: user.id },
+    orderBy: { createdAt: "desc" },
+    take: 20,
+  });
+  res.json(openings);
+});
+
+app.use("/webhook", bot.webhookCallback("/webhook"));
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`Server on :${PORT}`));
