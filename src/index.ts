@@ -25,6 +25,7 @@ declare global {
 function authMiddleware(req: express.Request, res: express.Response, next: express.NextFunction) {
   const initData = req.headers["x-telegram-init-data"] as string;
   if (!initData) return res.status(401).json({ error: "Missing initData" });
+
   try {
     req.tgUser = validateInitData(initData, BOT_TOKEN);
     next();
@@ -38,7 +39,12 @@ async function getOrCreateUser(tg: TelegramUser) {
   let user = await prisma.user.findUnique({ where: { telegramId } });
   if (!user) {
     user = await prisma.user.create({
-      data: { telegramId, username: tg.username, firstName: tg.first_name, balance: 0 },
+      data: {
+        telegramId,
+        username: tg.username,
+        firstName: tg.first_name,
+        balance: 0,
+      },
     });
   }
   return user;
@@ -46,7 +52,12 @@ async function getOrCreateUser(tg: TelegramUser) {
 
 app.post("/api/auth", authMiddleware, async (req, res) => {
   const user = await getOrCreateUser(req.tgUser!);
-  res.json({ id: user.id, telegramId: Number(user.telegramId), balance: user.balance, lastFreeCaseAt: user.lastFreeCaseAt });
+  res.json({
+    id: user.id,
+    telegramId: Number(user.telegramId),
+    balance: user.balance,
+    lastFreeCaseAt: user.lastFreeCaseAt,
+  });
 });
 
 app.get("/api/user", authMiddleware, async (req, res) => {
@@ -67,7 +78,14 @@ app.get("/api/user", authMiddleware, async (req, res) => {
 });
 
 app.get("/api/cases", (_req, res) => {
-  res.json(CASES.map((c) => ({ id: c.id, title: c.title, price: c.price, cooldownHours: c.cooldownHours })));
+  res.json(
+    CASES.map((c) => ({
+      id: c.id,
+      title: c.title,
+      price: c.price,
+      cooldownHours: c.cooldownHours,
+    }))
+  );
 });
 
 app.post("/api/case/open", authMiddleware, async (req, res) => {
@@ -97,39 +115,49 @@ app.post("/api/case/open", authMiddleware, async (req, res) => {
     prisma.user.update({
       where: { id: user.id },
       data: {
-        // Владелец не платит
         balance: !isAdmin && cfg.price > 0 ? { decrement: cfg.price } : undefined,
         lastFreeCaseAt: cfg.id === "free" ? now : undefined,
       },
     }),
     prisma.opening.create({
-      data: { userId: user.id, caseId: cfg.id, prizeName: prize.name, prizeValue: prize.value },
+      data: {
+        userId: user.id,
+        caseId: cfg.id,
+        prizeName: prize.name,
+        prizeValue: prize.value,
+      },
     }),
   ]);
 
-  // Начисление выигрыша
   const updated = await prisma.user.update({
     where: { id: user.id },
     data: { balance: { increment: prize.value } },
   });
 
-  res.json({ prize: { name: prize.name, value: prize.value }, newBalance: updated.balance });
+  res.json({
+    prize: { name: prize.name, value: prize.value },
+    newBalance: updated.balance,
+  });
 });
 
 app.post("/api/invoice", authMiddleware, async (req, res) => {
   const { amount } = req.body;
   const allowed = [50, 100, 250, 500];
-  if (!allowed.includes(amount)) return res.status(400).json({ error: "Invalid amount" });
+  if (!allowed.includes(amount)) {
+    return res.status(400).json({ error: "Invalid amount" });
+  }
 
   const user = await getOrCreateUser(req.tgUser!);
+
   await bot.api.sendInvoice(
     Number(user.telegramId),
     `Пополнение DadCase на ${amount} ⭐`,
-    `Пакет ${amount} Stars`,
+    `Пакет ${amount} Stars для открытия кейсов`,
     `topup_${user.id}_${amount}_${Date.now()}`,
     "XTR",
     [{ label: `${amount} Stars`, amount }]
   );
+
   res.json({ ok: true });
 });
 
@@ -138,13 +166,20 @@ app.post("/api/promo", authMiddleware, async (req, res) => {
   if (!code) return res.status(400).json({ error: "Missing code" });
 
   const user = await getOrCreateUser(req.tgUser!);
+
   const promo = await prisma.promoCode.findUnique({ where: { code } });
   if (!promo) return res.status(400).json({ error: "Promo not found" });
   if (promo.usedBy) return res.status(400).json({ error: "Promo already used" });
 
   await prisma.$transaction([
-    prisma.promoCode.update({ where: { id: promo.id }, data: { usedBy: user.id, usedAt: new Date() } }),
-    prisma.user.update({ where: { id: user.id }, data: { balance: { increment: promo.amount } } }),
+    prisma.promoCode.update({
+      where: { id: promo.id },
+      data: { usedBy: user.id, usedAt: new Date() },
+    }),
+    prisma.user.update({
+      where: { id: user.id },
+      data: { balance: { increment: promo.amount } },
+    }),
   ]);
 
   const updated = await prisma.user.findUnique({ where: { id: user.id } });
@@ -161,22 +196,20 @@ app.get("/api/history", authMiddleware, async (req, res) => {
   res.json(openings);
 });
 
-// 🆕 Заявка на вывод подарка
 app.post("/api/withdraw", authMiddleware, async (req, res) => {
   const { giftName } = req.body;
   if (!giftName) return res.status(400).json({ error: "Missing giftName" });
 
   const user = await getOrCreateUser(req.tgUser!);
 
-  // Отправляем уведомление владельцу
   if (ADMIN_ID) {
     await bot.api.sendMessage(
       ADMIN_ID,
       `🎁 ЗАЯВКА НА ВЫВОД ПОДАРКА!\n\n` +
-      `Пользователь: ${user.username ? "@" + user.username : user.firstName || "Без имени"}\n` +
-      `ID: ${user.telegramId}\n` +
-      `Подарок: ${giftName}\n` +
-      `Баланс: ${user.balance} ⭐`
+        `Пользователь: ${user.username ? "@" + user.username : user.firstName || "Без имени"}\n` +
+        `ID: ${user.telegramId}\n` +
+        `Подарок: ${giftName}\n` +
+        `Баланс: ${user.balance} ⭐`
     );
   }
 
@@ -185,5 +218,5 @@ app.post("/api/withdraw", authMiddleware, async (req, res) => {
 
 app.use("/webhook", webhookCallback(bot, "express"));
 
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT) || 3000;
 app.listen(PORT, "0.0.0.0", () => console.log(`Server on :${PORT}`));
