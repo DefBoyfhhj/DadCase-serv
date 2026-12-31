@@ -186,4 +186,4 @@ app.post("/api/withdraw", authMiddleware, async (req, res) => {
 app.use("/webhook", webhookCallback(bot, "express"));
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`Server on :${PORT}`));
+app.listen(PORT, "0.0.0.0", () => console.log(`Server on :${PORT}`));
